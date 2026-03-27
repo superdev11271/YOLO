@@ -8,38 +8,6 @@ import numpy as np
 import onnxruntime as ort
 
 
-def xywh2xyxy(x: np.ndarray) -> np.ndarray:
-    y = np.copy(x)
-    y[:, 0] = x[:, 0] - x[:, 2] / 2
-    y[:, 1] = x[:, 1] - x[:, 3] / 2
-    y[:, 2] = x[:, 0] + x[:, 2] / 2
-    y[:, 3] = x[:, 1] + x[:, 3] / 2
-    return y
-
-
-def nms(boxes: np.ndarray, scores: np.ndarray, score_threshold: float, nms_threshold: float) -> list[int]:
-    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas = (y2 - y1 + 1) * (x2 - x1 + 1)
-    keep = []
-    index = np.argsort(scores)[::-1]
-    while index.size > 0:
-        i = index[0]
-        keep.append(int(i))
-        if index.size == 1:
-            break
-        x11 = np.maximum(x1[i], x1[index[1:]])
-        y11 = np.maximum(y1[i], y1[index[1:]])
-        x22 = np.minimum(x2[i], x2[index[1:]])
-        y22 = np.minimum(y2[i], y2[index[1:]])
-        w = np.maximum(0, x22 - x11 + 1)
-        h = np.maximum(0, y22 - y11 + 1)
-        overlaps = w * h
-        ious = overlaps / (areas[i] + areas[index[1:]] - overlaps)
-        idx = np.where(ious <= nms_threshold)[0]
-        index = index[idx + 1]
-    return keep
-
-
 def scale_boxes(boxes: np.ndarray, input_shape: tuple, output_shape: tuple) -> np.ndarray:
     output_shape = output_shape[:2]
     gain = min(input_shape[0] / output_shape[0], input_shape[1] / output_shape[1])
@@ -130,50 +98,57 @@ class YoloSegment:
         return self.postprocess(outs)
 
     def postprocess(self, outs: list) -> list[SegObject]:
-        output = np.squeeze(outs[0]).T.astype(np.float32)
+        if len(outs) < 2:
+            raise ValueError("Expected two outputs: detections and mask proto.")
+
+        det = np.squeeze(outs[0]).astype(np.float32)
         proto = np.squeeze(outs[1]).astype(np.float32)
-        class_num = len(self.classes)
-        mask_dim = output.shape[1] - 4 - class_num
+
+        # New-version end-to-end segmentation output only:
+        # det shape: [N, 6 + mask_dim] -> [x1, y1, x2, y2, score, class_id, ...mask_coeffs]
+        if det.ndim == 1:
+            det = np.expand_dims(det, 0)
+        if det.ndim != 2 or det.shape[1] < 7:
+            raise ValueError(f"Expected detection output shape [N, 6+mask_dim], got {det.shape}")
+
+        mask_dim = det.shape[1] - 6
+        if proto.ndim != 3:
+            raise ValueError(f"Expected proto shape [mask_dim, mh, mw], got {proto.shape}")
+        if proto.shape[0] != mask_dim:
+            raise ValueError(
+                f"Mask coeff dim mismatch: det has {mask_dim}, proto has {proto.shape[0]}"
+            )
+
         input_shape = self.imgsz
         output_shape = self._orig_shape
 
-        boxes_list = []
-        scores_list = []
-        class_ids_list = []
-        preds_list = []
-
-        classes_scores = output[..., 4 : (4 + class_num)]
-        for i in range(output.shape[0]):
-            class_id = np.argmax(classes_scores[i])
-            score = classes_scores[i][class_id]
-            if score > self.conf:
-                boxes_list.append(np.concatenate([output[i, :4], np.array([score, class_id])]))
-                scores_list.append(score)
-                class_ids_list.append(class_id)
-                preds_list.append(output[i])
-
-        if len(boxes_list) == 0:
+        keep = det[:, 4] > self.conf
+        det = det[keep]
+        if det.shape[0] == 0:
             return []
 
-        boxes = np.array(boxes_list)
-        boxes = xywh2xyxy(boxes)
-        scores = np.array(scores_list)
-        indices = nms(boxes, scores, self.conf, self.iou)
-        boxes = boxes[indices]
-        preds = np.array(preds_list)[indices]
-        masks_in = preds[..., -mask_dim:]
+        boxes_input = det[:, :4].copy()  # x1, y1, x2, y2 in letterboxed input coords
+        scores = det[:, 4].copy()
+        class_ids = det[:, 5].astype(np.int32)
+        masks_in = det[:, 6:]
+
+        # Map boxes from letterboxed input scale to original image scale.
+        boxes_scaled = np.concatenate([boxes_input, scores[:, None], class_ids[:, None]], axis=1)
+        boxes_scaled = scale_boxes(boxes_scaled, input_shape, output_shape)
+        boxes_orig = boxes_scaled[:, :4]
+        scores = boxes_scaled[:, 4]
+        class_ids = boxes_scaled[:, 5].astype(np.int32)
 
         c, mh, mw = proto.shape
         masks = (masks_in @ proto.reshape(c, -1)).reshape(-1, mh, mw)
 
-        downsampled_bboxes = boxes[:, :4].copy()
+        # Crop masks in proto resolution using boxes in input-image scale.
+        downsampled_bboxes = boxes_input.copy()
         downsampled_bboxes[:, 0] *= mw / input_shape[1]
         downsampled_bboxes[:, 2] *= mw / input_shape[1]
         downsampled_bboxes[:, 1] *= mh / input_shape[0]
         downsampled_bboxes[:, 3] *= mh / input_shape[0]
         masks = crop_mask(masks, downsampled_bboxes)
-
-        boxes = scale_boxes(boxes, input_shape, output_shape)
 
         resized_masks = []
         for k in range(len(masks)):
@@ -183,12 +158,17 @@ class YoloSegment:
         resized_masks = (np.array(resized_masks) > 0).astype(np.uint8)
 
         results = []
-        for k in range(len(boxes)):
+        for k in range(len(boxes_scaled)):
+            cls_id = int(class_ids[k])
+            if cls_id < 0:
+                cls_id = 0
+            elif cls_id >= len(self.classes):
+                cls_id = len(self.classes) - 1
             results.append(SegObject(
-                box=boxes[k, :4],
+                box=boxes_orig[k, :4],
                 mask=resized_masks[k],
-                class_id=int(boxes[k, 5]),
-                conf=float(boxes[k, 4]),
+                class_id=cls_id,
+                conf=float(scores[k]),
             ))
         return results
 

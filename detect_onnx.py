@@ -52,34 +52,49 @@ class YoloDetect:
         return image_data
 
     def postprocess(self, output: list[np.ndarray]) -> list[dict]:
-        outputs = np.transpose(np.squeeze(output[0]))
-        rows = outputs.shape[0]
+        preds = np.squeeze(output[0])
+        if preds.ndim == 1:
+            preds = np.expand_dims(preds, 0)
+
+        # New-version end-to-end output only: [1, N, 6] or [N, 6]
+        # Each row is [x1, y1, x2, y2, score, class_id].
+        if preds.ndim != 2 or preds.shape[1] != 6:
+            raise ValueError(f"Expected end-to-end output shape [N,6], got {preds.shape}")
+
+        rows = preds.shape[0]
         boxes = []
         scores = []
         class_ids = []
 
         gain = min(self.input_height / self.img_height, self.input_width / self.img_width)
-        outputs[:, 0] -= self.pad[1]
-        outputs[:, 1] -= self.pad[0]
 
         for i in range(rows):
-            classes_scores = outputs[i][4:]
-            max_score = np.amax(classes_scores)
-            if max_score >= self.confidence_thres:
-                class_id = np.argmax(classes_scores)
-                x, y, w, h = outputs[i][0], outputs[i][1], outputs[i][2], outputs[i][3]
-                left = int((x - w / 2) / gain)
-                top = int((y - h / 2) / gain)
-                width = int(w / gain)
-                height = int(h / gain)
-                class_ids.append(class_id)
-                scores.append(float(max_score))
-                boxes.append([left, top, width, height])
+            row = preds[i]
+            score = float(row[4])
+            if score < self.confidence_thres:
+                continue
 
-        indices = cv2.dnn.NMSBoxes(boxes, scores, self.confidence_thres, self.iou_thres)
+            class_id = int(row[5])
+            x1 = (float(row[0]) - self.pad[1]) / gain
+            y1 = (float(row[1]) - self.pad[0]) / gain
+            x2 = (float(row[2]) - self.pad[1]) / gain
+            y2 = (float(row[3]) - self.pad[0]) / gain
+
+            left = int(max(0, min(self.img_width - 1, x1)))
+            top = int(max(0, min(self.img_height - 1, y1)))
+            right = int(max(0, min(self.img_width - 1, x2)))
+            bottom = int(max(0, min(self.img_height - 1, y2)))
+            width = max(0, right - left)
+            height = max(0, bottom - top)
+            if width == 0 or height == 0:
+                continue
+
+            class_ids.append(class_id)
+            scores.append(score)
+            boxes.append([left, top, width, height])
+
         result = []
-        for i in np.array(indices).flatten():
-            idx = int(i)
+        for idx in range(len(boxes)):
             result.append({
                 "box": boxes[idx],
                 "class_id": class_ids[idx],
